@@ -57,6 +57,8 @@ import org.apache.parquet.column.ColumnDescriptor;
 import org.apache.parquet.column.statistics.IntStatistics;
 import org.apache.parquet.example.data.Group;
 import org.apache.parquet.example.data.simple.SimpleGroupFactory;
+import org.apache.parquet.format.ColumnOrder;
+import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.hadoop.ParquetWriter;
 import org.apache.parquet.hadoop.example.ExampleParquetWriter;
 import org.apache.parquet.io.LocalOutputFile;
@@ -485,6 +487,43 @@ public class TestParquetReader
                 ImmutableMap.of(
                         "l_shipdate", Domain.multipleValues(DATE, ImmutableList.of(LocalDate.of(1993, 1, 1).toEpochDay(), LocalDate.of(1997, 1, 1).toEpochDay())),
                         "l_commitdate", Domain.create(ValueSet.ofRanges(Range.greaterThan(DATE, LocalDate.of(1995, 1, 1).toEpochDay())), false)));
+    }
+
+    @Test
+    public void testUnknownColumnOrder()
+            throws IOException
+    {
+        List<Type> types = ImmutableList.of(BIGINT, BIGINT);
+        List<String> columnNames = ImmutableList.of("a", "b");
+        ParquetReaderOptions options = ParquetReaderOptions.defaultOptions();
+        ParquetDataSource source = new TestingParquetDataSource(
+                writeParquetFile(
+                        ParquetWriterOptions.builder().setMaxPageValueCount(100).setBatchSize(50).setDictionaryDisabledColumns(ImmutableSet.of("a")).build(),
+                        types,
+                        columnNames,
+                        generateInputPages(types, 100, LongStream.range(0, 300).boxed().toList())),
+                options);
+        FileMetaData footer = MetadataReader.readFooter(source, Optional.empty()).getParquetMetadata();
+        // An unrecognized column order is read as an empty union.
+        footer.getColumn_orders().set(0, new ColumnOrder());
+        ParquetMetadata metadata = new ParquetMetadata(footer, source.getId(), Optional.empty());
+
+        // Neither the row group nor the pages can be excluded using a's bounds. Only b can exclude pages.
+        TupleDomain<String> predicate = TupleDomain.withColumnDomains(ImmutableMap.of(
+                "a", Domain.singleValue(BIGINT, 301L),
+                "b", Domain.singleValue(BIGINT, 250L)));
+        try (ParquetReader reader = createParquetReader(source, metadata, options, newSimpleAggregatedMemoryContext(), types, columnNames, predicate)) {
+            ImmutableList.Builder<Long> values = ImmutableList.builder();
+            for (SourcePage page = reader.nextPage(); page != null; page = reader.nextPage()) {
+                values.addAll(blockValues(page.getBlock(0)));
+            }
+            assertThat(values.build()).containsExactlyElementsOf(LongStream.range(200, 300).boxed().toList());
+        }
+
+        TupleDomain<String> onlyNull = TupleDomain.withColumnDomains(ImmutableMap.of("a", Domain.onlyNull(BIGINT)));
+        try (ParquetReader reader = createParquetReader(source, metadata, options, newSimpleAggregatedMemoryContext(), types, columnNames, onlyNull)) {
+            assertThat(reader.nextPage()).isNull();
+        }
     }
 
     @Test
