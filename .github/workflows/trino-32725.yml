@@ -1,0 +1,67 @@
+name: Parquet column order checks
+
+on:
+  push:
+    branches: [ci-run-trino-32725]
+
+permissions:
+  contents: read
+
+jobs:
+  parquet:
+    if: github.repository == 'wozhenbang2004/trino'
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      CANDIDATE_SHA: 7c88872e3a4df08457ac5e6b0cf6f29edd376016
+      CONTINUOUS_INTEGRATION: 'true'
+      MAVEN_ARGS: --global-settings ${{ github.workspace }}/.mvn/settings-ci.xml
+      MAVEN_OPTS: -Xmx3G -XX:+ExitOnOutOfMemoryError
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify candidate commit and source files
+        run: |
+          git log -1 --format='%H %s'
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          sha256sum --check <<'SUMS'
+          23d7345044e511830d6e879d03f305f8721b95b997b56ab3e4f011c98a0caa84  lib/trino-parquet/src/main/java/io/trino/parquet/metadata/ParquetMetadata.java
+          cad5749ae277d05bc18481e89dc4555d9572ae487a1d7c1d5ba420590430486c  lib/trino-parquet/src/test/java/io/trino/parquet/reader/TestParquetReader.java
+          SUMS
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: corretto
+          java-version: '25.0.5.1.2'
+          overwrite-settings: false
+      - name: Build Parquet and its reactor dependencies
+        run: |
+          java -version
+          ./mvnw -B -V -ntp -T 1C -pl lib/trino-parquet -am install \
+            -DskipTests -Dair.check.skip-all=true -Dmaven.source.skip=true \
+            -Dmaven.javadoc.skip=true -Dskip.installbun=true -Dskip.bun=true
+      - name: Run reader and pruning tests
+        run: |
+          ./mvnw -B -ntp -pl lib/trino-parquet test -Dair.check.skip-all=true \
+            -Dtest='TestParquetReader#testUnknownColumnOrder+testPageIndexWithDisjuncts+testPageIndexNotReadForFullyMatchingRowGroups+testReadMetadataWithSplitOffset,TestTupleDomainParquetPredicate#testIndexLookupCandidates+testColumnIndexWithNoNullsCount'
+          python3 - <<'PY'
+          from pathlib import Path
+          from xml.etree import ElementTree
+          reports = Path('lib/trino-parquet/target/surefire-reports')
+          expected = {'testUnknownColumnOrder', 'testPageIndexWithDisjuncts', 'testPageIndexNotReadForFullyMatchingRowGroups',
+                      'testReadMetadataWithSplitOffset', 'testIndexLookupCandidates', 'testColumnIndexWithNoNullsCount'}
+          passed = set()
+          for path in reports.glob('TEST-*.xml'):
+              for case in ElementTree.parse(path).iter('testcase'):
+                  if not any(case.find(tag) is not None for tag in ('skipped', 'error', 'failure')):
+                      passed.add(case.attrib['name'].removesuffix('()'))
+          if expected - passed:
+              raise SystemExit(f'Missing passing tests: {sorted(expected - passed)}')
+          print('Passed:', sorted(expected))
+          PY
+      - name: Run module checks
+        run: ./mvnw -B -ntp -pl lib/trino-parquet verify -DskipTests -P ci
+      - name: Run Error Prone
+        run: ./mvnw -B -ntp -pl lib/trino-parquet clean test-compile -DskipTests -Dair.check.skip-all=true -P errorprone-compiler
