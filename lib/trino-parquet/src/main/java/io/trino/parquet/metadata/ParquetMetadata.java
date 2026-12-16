@@ -28,11 +28,13 @@ import org.apache.parquet.column.Encoding;
 import org.apache.parquet.format.ColumnChunk;
 import org.apache.parquet.format.ColumnCryptoMetaData;
 import org.apache.parquet.format.ColumnMetaData;
+import org.apache.parquet.format.ColumnOrder;
 import org.apache.parquet.format.EncryptionWithColumnKey;
 import org.apache.parquet.format.FileMetaData;
 import org.apache.parquet.format.KeyValue;
 import org.apache.parquet.format.RowGroup;
 import org.apache.parquet.format.SchemaElement;
+import org.apache.parquet.format.Statistics;
 import org.apache.parquet.format.Util;
 import org.apache.parquet.hadoop.metadata.ColumnPath;
 import org.apache.parquet.hadoop.metadata.CompressionCodecName;
@@ -176,19 +178,27 @@ public class ParquetMetadata
                     }
 
                     PrimitiveType primitiveType = messageType.getType(columnPath.toArray()).asPrimitiveType();
+                    boolean supportedOrder = isColumnOrderSupported(columnOrdinal);
+                    Statistics statistics = metaData.getStatistics();
+                    if (!supportedOrder && statistics != null && statistics.isSetMin_value() && statistics.isSetMax_value()) {
+                        // The null count remains usable even when min_value and max_value are not.
+                        statistics = statistics.isSetNull_count() ? new Statistics().setNull_count(statistics.getNull_count()) : null;
+                    }
                     ColumnChunkMetadata column = ColumnChunkMetadata.get(
                             columnPath,
                             primitiveType,
                             CompressionCodecName.fromParquet(metaData.codec),
                             convertEncodingStats(metaData.encoding_stats),
                             readEncodings(metaData.encodings),
-                            MetadataReader.readStats(Optional.ofNullable(parquetMetadata.getCreated_by()), Optional.ofNullable(metaData.statistics), primitiveType),
+                            MetadataReader.readStats(Optional.ofNullable(parquetMetadata.getCreated_by()), Optional.ofNullable(statistics), primitiveType),
                             metaData.data_page_offset,
                             metaData.dictionary_page_offset,
                             metaData.num_values,
                             metaData.total_compressed_size,
                             metaData.total_uncompressed_size);
-                    column.setColumnIndexReference(toColumnIndexReference(columnChunk));
+                    if (supportedOrder) {
+                        column.setColumnIndexReference(toColumnIndexReference(columnChunk));
+                    }
                     column.setOffsetIndexReference(toOffsetIndexReference(columnChunk));
                     column.setBloomFilterOffset(metaData.bloom_filter_offset);
                     if (metaData.isSetBloom_filter_length()) {
@@ -215,6 +225,16 @@ public class ParquetMetadata
         }
 
         return blocks;
+    }
+
+    private boolean isColumnOrderSupported(int columnOrdinal)
+    {
+        // Column orders follow the same leaf order as the column chunks. Older writers, including Trino, omitted them.
+        if (columnOrdinal >= parquetMetadata.getColumn_ordersSize()) {
+            return true;
+        }
+        ColumnOrder order = parquetMetadata.getColumn_orders().get(columnOrdinal);
+        return order.isSetTYPE_ORDER() || order.isSetIEEE_754_TOTAL_ORDER();
     }
 
     @VisibleForTesting
